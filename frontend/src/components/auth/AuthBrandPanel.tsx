@@ -29,7 +29,7 @@ export default function AuthBrandPanel() {
 
       <div className="relative">
         <h2 className="text-3xl font-bold leading-tight text-white xl:text-4xl">
-          Printing shouldn&apos;t mean standing  in
+          Printing shouldn&apos;t mean standing in a queue.
         </h2>
         <p className="mt-4 max-w-md leading-relaxed text-blue-100">
           Upload once, compare shops nearby, and get exactly what you need — delivered.
