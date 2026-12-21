@@ -3,7 +3,39 @@ import { prisma } from './database';
 import { env } from './env';
 import { logger } from './logger';
 
-export const STORE_SEARCH_INDEX = 'prinzex-stores-v1';
+// v2 introduces a search-time synonym analyzer; Elasticsearch analyzers cannot
+// be added to existing fields, so this index version is rebuilt on startup.
+export const STORE_SEARCH_INDEX = 'prinzex-stores-v2';
+
+export const STORE_SEARCH_SYNONYM_GROUPS = [
+  [
+    'photocopy',
+    'photo copy',
+    'photocopying',
+    'photo copying',
+    'xerox',
+    'document copy',
+    'document copying',
+    'document print',
+    'document printing',
+    'print documents',
+    'printing documents',
+  ],
+  ['spiral binding', 'spiral bind', 'coil binding', 'coil bind'],
+  ['business card', 'business cards', 'visiting card', 'visiting cards'],
+  ['color printing', 'colour printing', 'color print', 'colour print'],
+  ['flex banner', 'flex banners', 'flex printing', 'banner printing'],
+  ['lamination', 'laminate', 'laminating'],
+  ['poster print', 'poster printing', 'print posters'],
+] as const;
+
+export function equivalentSearchPhrases(query: string): string[] {
+  const normalized = query.toLowerCase().trim();
+  const equivalents = STORE_SEARCH_SYNONYM_GROUPS
+    .filter((group) => group.some((phrase) => normalized.includes(phrase)))
+    .flatMap((group) => [...group]);
+  return [...new Set([normalized, ...equivalents])];
+}
 
 export interface StoreSearchService {
   serviceId: string;
@@ -50,12 +82,45 @@ export interface StoreSearchResult {
 
 const client = new Client({ node: env.ELASTICSEARCH_URL });
 
+const analysisSettings: estypes.IndicesIndexSettings = {
+  analysis: {
+    filter: {
+      store_synonyms: {
+        type: 'synonym_graph',
+        synonyms: STORE_SEARCH_SYNONYM_GROUPS.map((group) => group.join(', ')),
+      },
+    },
+    analyzer: {
+      store_index: {
+        type: 'custom',
+        tokenizer: 'standard',
+        filter: ['lowercase', 'asciifolding'],
+      },
+      store_search: {
+        type: 'custom',
+        tokenizer: 'standard',
+        filter: ['lowercase', 'asciifolding', 'store_synonyms'],
+      },
+    },
+  },
+};
+
 const mappings: estypes.MappingTypeMapping = {
   properties: {
     sellerId: { type: 'keyword' },
-    storeName: { type: 'text', fields: { keyword: { type: 'keyword' } } },
-    city: { type: 'text', fields: { keyword: { type: 'keyword' } } },
-    description: { type: 'text' },
+    storeName: {
+      type: 'text',
+      analyzer: 'store_index',
+      search_analyzer: 'store_search',
+      fields: { keyword: { type: 'keyword' } },
+    },
+    city: {
+      type: 'text',
+      analyzer: 'store_index',
+      search_analyzer: 'store_index',
+      fields: { keyword: { type: 'keyword' } },
+    },
+    description: { type: 'text', analyzer: 'store_index', search_analyzer: 'store_search' },
     averageRating: { type: 'float' },
     totalOrders: { type: 'integer' },
     minPrice: { type: 'float' },
@@ -64,9 +129,19 @@ const mappings: estypes.MappingTypeMapping = {
       type: 'nested',
       properties: {
         serviceId: { type: 'keyword' },
-        serviceName: { type: 'text', fields: { keyword: { type: 'keyword' } } },
+        serviceName: {
+          type: 'text',
+          analyzer: 'store_index',
+          search_analyzer: 'store_search',
+          fields: { keyword: { type: 'keyword' } },
+        },
         categoryId: { type: 'keyword' },
-        categoryName: { type: 'text', fields: { keyword: { type: 'keyword' } } },
+        categoryName: {
+          type: 'text',
+          analyzer: 'store_index',
+          search_analyzer: 'store_search',
+          fields: { keyword: { type: 'keyword' } },
+        },
         basePrice: { type: 'float' },
         unit: { type: 'keyword' },
       },
@@ -91,7 +166,7 @@ export async function connectElasticSearch(): Promise<void> {
 
   const exists = await client.indices.exists({ index: STORE_SEARCH_INDEX });
   if (!exists) {
-    await client.indices.create({ index: STORE_SEARCH_INDEX, mappings });
+    await client.indices.create({ index: STORE_SEARCH_INDEX, settings: analysisSettings, mappings });
   }
   await reindexApprovedStores();
   logger.info('Elasticsearch connected and store index refreshed', {
@@ -108,7 +183,7 @@ export async function disconnectElasticSearch(): Promise<void> {
 export async function reindexApprovedStores(): Promise<number> {
   const exists = await client.indices.exists({ index: STORE_SEARCH_INDEX });
   if (!exists) {
-    await client.indices.create({ index: STORE_SEARCH_INDEX, mappings });
+    await client.indices.create({ index: STORE_SEARCH_INDEX, settings: analysisSettings, mappings });
   } else {
     await client.deleteByQuery({
       index: STORE_SEARCH_INDEX,
@@ -217,6 +292,33 @@ export async function syncSellerSearchDocument(sellerId: string): Promise<void> 
   }
 }
 
+function textSearchQuery(
+  query: string,
+  fields: string[],
+): estypes.QueryDslQueryContainer {
+  return {
+    bool: {
+      should: [
+        // The mapped search analyzer expands phrase synonyms such as
+        // "photo copy" ↔ "photocopy" and "xerox".
+        { multi_match: { query, fields, type: 'best_fields' } },
+        // Keep a separate non-synonym branch for spelling-error tolerance;
+        // Elasticsearch fuzzy queries and synonym graphs do not mix well.
+        {
+          multi_match: {
+            query,
+            fields,
+            type: 'best_fields',
+            analyzer: 'store_index',
+            fuzziness: 'AUTO',
+          },
+        },
+      ],
+      minimum_should_match: 1,
+    },
+  };
+}
+
 export async function searchStores(input: StoreSearchInput): Promise<StoreSearchResult> {
   const filters: estypes.QueryDslQueryContainer[] = [];
   if (input.city) filters.push({ match: { city: { query: input.city, operator: 'and', fuzziness: 'AUTO' } } });
@@ -236,25 +338,14 @@ export async function searchStores(input: StoreSearchInput): Promise<StoreSearch
         {
           bool: {
             should: [
-              {
-                multi_match: {
-                  query: input.q,
-                  fields: ['storeName^4', 'description^1.5'],
-                  type: 'best_fields',
-                  fuzziness: 'AUTO',
-                },
-              },
+              textSearchQuery(input.q, ['storeName^4', 'description^1.5']),
               {
                 nested: {
                   path: 'services',
-                  query: {
-                    multi_match: {
-                      query: input.q,
-                      fields: ['services.serviceName^3', 'services.categoryName^2'],
-                      type: 'best_fields',
-                      fuzziness: 'AUTO',
-                    },
-                  },
+                  query: textSearchQuery(input.q, [
+                    'services.serviceName^3',
+                    'services.categoryName^2',
+                  ]),
                 },
               },
             ],
@@ -294,7 +385,7 @@ export async function searchStoreSuggestions(
       index: STORE_SEARCH_INDEX,
       query: {
         bool: {
-          must: [{ match: { storeName: { query: q, fuzziness: 'AUTO' } } }],
+          must: [textSearchQuery(q, ['storeName'])],
           filter: cityFilter,
         },
       },
@@ -309,13 +400,10 @@ export async function searchStoreSuggestions(
             {
               nested: {
                 path: 'services',
-                query: {
-                  multi_match: {
-                    query: q,
-                    fields: ['services.serviceName^2', 'services.categoryName'],
-                    fuzziness: 'AUTO',
-                  },
-                },
+                query: textSearchQuery(q, [
+                  'services.serviceName^2',
+                  'services.categoryName',
+                ]),
               },
             },
           ],
@@ -329,13 +417,10 @@ export async function searchStoreSuggestions(
             mode: 'min',
             nested: {
               path: 'services',
-              filter: {
-                multi_match: {
-                  query: q,
-                  fields: ['services.serviceName', 'services.categoryName'],
-                  fuzziness: 'AUTO',
-                },
-              },
+              filter: textSearchQuery(q, [
+                'services.serviceName',
+                'services.categoryName',
+              ]),
             },
           },
         },

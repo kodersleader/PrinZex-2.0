@@ -25,10 +25,12 @@ npm run dev                   # http://localhost:5000 (GET /health for liveness)
 PostgreSQL to host port `5433` to avoid conflicts with a local PostgreSQL service; the
 `.env.example` URL is set to match. Elasticsearch is available at
 `http://localhost:9200`; configure `ELASTICSEARCH_URL` in `.env` if it runs elsewhere.
-On API startup, the backend rebuilds the `prinzex-stores-v1` index from approved stores
-and active services. Seller profile, service, approval and order-related store updates
-are synchronized into the index. Search requests use Elasticsearch for text matching,
-filters, ranking and autocomplete; PostgreSQL remains the source of truth for returned
+On API startup, the backend rebuilds the `prinzex-stores-v2` index from approved stores
+and active services. The index uses typo-tolerant matching plus print-domain synonyms
+(e.g. `photocopy`, `photo copy`, `xerox`, and `document printing`). Seller profile,
+service, approval and order-related store updates are synchronized into the index.
+Search requests use Elasticsearch for text matching, filters, ranking and autocomplete;
+PostgreSQL remains the source of truth for returned
 store details. Elasticsearch runs without authentication in this local development
 Compose configuration—do not expose that configuration publicly.
 

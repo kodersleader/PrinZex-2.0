@@ -1,7 +1,12 @@
 import { createHash } from 'crypto';
 import type { Prisma, Seller } from '@prisma/client';
 import { prisma } from '../../config/database';
-import { searchStores, searchStoreSuggestions, type StoreSearchHit } from '../../config/elasticsearch';
+import {
+  equivalentSearchPhrases,
+  searchStores,
+  searchStoreSuggestions,
+  type StoreSearchHit,
+} from '../../config/elasticsearch';
 import { REDIS_KEYS, REDIS_TTL } from '../../config/redis';
 import { ApiError } from '../../utils/ApiError';
 import { getCache, setCache } from '../../utils/cache';
@@ -452,10 +457,24 @@ export async function getSuggestions(query: SuggestionsQuery): Promise<CachedRes
 function matchingServices(hit: StoreSearchHit, query: string) {
   const normalized = query.toLowerCase().trim();
   const terms = normalized.split(/\s+/).filter(Boolean);
+  const equivalents = equivalentSearchPhrases(query);
+  const querySynonym = equivalents
+    .slice(1)
+    .filter((phrase) => normalized.includes(phrase))
+    .sort((a, b) => b.length - a.length)[0];
+  const remainingTerms = querySynonym
+    ? normalized.replace(querySynonym, '').trim().split(/\s+/).filter(Boolean)
+    : [];
+
   return hit.document.services
     .filter((service) => {
       const text = `${service.serviceName} ${service.categoryName}`.toLowerCase();
-      return text.includes(normalized) || terms.every((term) => text.includes(term));
+      const directMatch = text.includes(normalized) || terms.every((term) => text.includes(term));
+      const synonymMatch =
+        Boolean(querySynonym) &&
+        equivalents.slice(1).some((phrase) => text.includes(phrase)) &&
+        remainingTerms.every((term) => text.includes(term));
+      return directMatch || synonymMatch;
     })
     .sort((a, b) => a.basePrice - b.basePrice);
 }
