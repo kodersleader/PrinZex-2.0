@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import type { Prisma, Seller } from '@prisma/client';
 import { prisma } from '../../config/database';
+import { searchStores, searchStoreSuggestions, type StoreSearchHit } from '../../config/elasticsearch';
 import { REDIS_KEYS, REDIS_TTL } from '../../config/redis';
 import { ApiError } from '../../utils/ApiError';
 import { getCache, setCache } from '../../utils/cache';
@@ -133,16 +134,6 @@ export async function listStores(query: ListStoresQuery): Promise<CachedResult<P
 
   // ── where clause ─────────────────────────────────────────────────────────
   const and: Prisma.SellerWhereInput[] = [];
-  if (query.q) {
-    and.push({
-      OR: [
-        { storeName: { contains: query.q, mode: 'insensitive' } },
-        { description: { contains: query.q, mode: 'insensitive' } },
-        { services: { some: { serviceName: { contains: query.q, mode: 'insensitive' } } } },
-        { services: { some: { categoryName: { contains: query.q, mode: 'insensitive' } } } },
-      ],
-    });
-  }
   if (query.minRating !== undefined) {
     and.push({ averageRating: { gte: query.minRating } });
   }
@@ -165,8 +156,38 @@ export async function listStores(query: ListStoresQuery): Promise<CachedResult<P
 
   let rows: StoreListRow[];
   let total: number;
+  const searchHitBySellerId = new Map<string, StoreSearchHit>();
 
-  if (query.sort === 'distance' || query.sort === 'price_asc' || query.sort === 'price_desc') {
+  if (query.q) {
+    const search = await searchStores({
+      q: query.q,
+      city:
+        query.city && query.city.trim().toLowerCase() !== 'location'
+          ? query.city.trim()
+          : undefined,
+      minRating: query.minRating,
+      categoryIds,
+      sort: query.sort,
+      lat: query.lat,
+      lng: query.lng,
+      page: query.page,
+      limit: query.limit,
+    });
+    const hitIds = search.hits.map(({ document }) => document.sellerId);
+    search.hits.forEach((hit) => searchHitBySellerId.set(hit.document.sellerId, hit));
+    const dbRows = hitIds.length
+      ? await prisma.seller.findMany({
+          where: { ...where, id: { in: hitIds } },
+          select: storeListSelect,
+        })
+      : [];
+    const rowsById = new Map(dbRows.map((row) => [row.id, row]));
+    rows = hitIds.flatMap((id) => {
+      const row = rowsById.get(id);
+      return row ? [row] : [];
+    });
+    total = search.total;
+  } else if (query.sort === 'distance' || query.sort === 'price_asc' || query.sort === 'price_desc') {
     // Computed sorts run in the app layer over a bounded working set.
     const WORKING_SET_LIMIT = 200;
     const candidates = await prisma.seller.findMany({
@@ -212,20 +233,14 @@ export async function listStores(query: ListStoresQuery): Promise<CachedResult<P
   // are aggregated separately and merged.
   const reviewCounts = await reviewCountsFor(rows.map((row) => row.id));
 
-  // If a search query is provided, find the best matching service for each seller
-  // (searching all services, not just the top 5 included in storeListSelect).
-  const sellerIds = rows.map((r) => r.id);
+  // Search hits carry the indexed service text; use it to identify the best
+  // matching service without falling back to SQL text matching.
   const searchMatches = query.q
-    ? await prisma.sellerService.findMany({
-        where: {
-          sellerId: { in: sellerIds },
-          isActive: true,
-          OR: [
-            { serviceName: { contains: query.q, mode: 'insensitive' } },
-            { categoryName: { contains: query.q, mode: 'insensitive' } },
-          ],
-        },
-        orderBy: { basePrice: 'asc' },
+    ? rows.flatMap((row) => {
+        const hit = searchHitBySellerId.get(row.id);
+        if (!hit) return [];
+        const match = findMatchingService(hit, query.q!);
+        return match ? [{ sellerId: row.id, ...match }] : [];
       })
     : [];
 
@@ -233,17 +248,10 @@ export async function listStores(query: ListStoresQuery): Promise<CachedResult<P
     let matchedService = null;
 
     if (query.q) {
-      const q = query.q.toLowerCase();
-      // Find the cheapest matching service from either searchMatches OR the pre-fetched top 5.
-      const match =
-        searchMatches.find((m) => m.sellerId === seller.id) ||
-        seller.services.find(
-          (s) =>
-            s.serviceName.toLowerCase().includes(q) || s.categoryName.toLowerCase().includes(q),
-        );
+      const match = searchMatches.find((m) => m.sellerId === seller.id);
       if (match) {
         matchedService = {
-          id: match.serviceId || match.id,
+          id: match.serviceId,
           serviceName: match.serviceName,
           basePrice: Number(match.basePrice),
           unit: match.unit,
@@ -399,53 +407,62 @@ export async function getSuggestions(query: SuggestionsQuery): Promise<CachedRes
     return { result: cached, cacheHit: true };
   }
 
-  const cityFilter = query.city
-    ? { city: { equals: query.city, mode: 'insensitive' as const } }
-    : {};
+  const search = await searchStoreSuggestions(query.q, query.city);
+  const storeHits = search.stores;
+  const storeIds = storeHits.map(({ document }) => document.sellerId);
+  const storeRows = storeIds.length
+    ? await prisma.seller.findMany({
+        where: { id: { in: storeIds }, status: 'APPROVED' },
+        select: { id: true, storeName: true, city: true, logoUrl: true },
+      })
+    : [];
+  const storesById = new Map(storeRows.map((store) => [store.id, store]));
+  const stores = storeIds.flatMap((id) => {
+    const store = storesById.get(id);
+    return store ? [store] : [];
+  });
 
-  const [stores, serviceRows] = await prisma.$transaction([
-    prisma.seller.findMany({
-      where: {
-        status: 'APPROVED',
-        ...cityFilter,
-        storeName: { contains: query.q, mode: 'insensitive' },
-      },
-      select: { id: true, storeName: true, city: true, logoUrl: true },
-      orderBy: [{ averageRating: 'desc' }],
-      take: 5,
-    }),
-    prisma.sellerService.findMany({
-      where: {
-        isActive: true,
-        serviceName: { contains: query.q, mode: 'insensitive' },
-        seller: { status: 'APPROVED', ...cityFilter },
-      },
-      select: {
-        serviceId: true,
-        serviceName: true,
-        categoryName: true,
-        basePrice: true,
-        sellerId: true,
-        seller: { select: { storeName: true } },
-      },
-      orderBy: [{ basePrice: 'asc' }],
-      take: 5,
-    }),
-  ]);
-
-  const result: SearchSuggestions = {
-    stores,
-    services: serviceRows.map(({ seller, ...service }) => ({
-      ...service,
-      storeName: seller.storeName,
-    })),
-  };
+  const serviceSuggestions = new Map<string, SearchSuggestions['services'][number]>();
+  for (const hit of search.services) {
+    const sellerId = hit.document.sellerId;
+    for (const service of matchingServices(hit, query.q)) {
+      const key = `${sellerId}:${service.serviceId}`;
+      if (!serviceSuggestions.has(key)) {
+        serviceSuggestions.set(key, {
+          serviceId: service.serviceId,
+          serviceName: service.serviceName,
+          categoryName: service.categoryName,
+          basePrice: service.basePrice,
+          sellerId,
+          storeName: hit.document.storeName,
+        });
+      }
+      if (serviceSuggestions.size >= 5) break;
+    }
+    if (serviceSuggestions.size >= 5) break;
+  }
+  const result: SearchSuggestions = { stores, services: [...serviceSuggestions.values()] };
 
   await setCache(cacheKey, result, REDIS_TTL.CACHE_SUGGEST);
   return { result, cacheHit: false };
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+function matchingServices(hit: StoreSearchHit, query: string) {
+  const normalized = query.toLowerCase().trim();
+  const terms = normalized.split(/\s+/).filter(Boolean);
+  return hit.document.services
+    .filter((service) => {
+      const text = `${service.serviceName} ${service.categoryName}`.toLowerCase();
+      return text.includes(normalized) || terms.every((term) => text.includes(term));
+    })
+    .sort((a, b) => a.basePrice - b.basePrice);
+}
+
+function findMatchingService(hit: StoreSearchHit, query: string) {
+  return matchingServices(hit, query)[0] ?? null;
+}
 
 export interface PublicReview {
   id: string;

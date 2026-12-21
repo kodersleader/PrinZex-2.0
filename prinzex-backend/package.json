@@ -21,6 +21,7 @@
     "db:merge-print": "tsx prisma/merge-print-services.ts",
     "db:backfill-page-rates": "tsx prisma/backfill-page-rates.ts",
     "db:rename-print-service": "tsx prisma/rename-print-service.ts",
+    "search:reindex": "tsx scripts/reindex-store-search.ts",
     "db:reset": "prisma migrate reset --force && npm run db:seed && npm run db:seed:mongo",
     "lint": "eslint src --ext .ts",
     "lint:all": "eslint . --ext .ts",
@@ -33,6 +34,7 @@
     "seed": "tsx prisma/seed.ts"
   },
   "dependencies": {
+    "@elastic/elasticsearch": "^8.19.2",
     "@prisma/client": "^5.22.0",
     "@socket.io/redis-adapter": "^8.3.0",
     "@types/multer": "^2.2.0",

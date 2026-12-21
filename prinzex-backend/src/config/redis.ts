@@ -56,6 +56,7 @@ export const REDIS_KEYS = {
   ADMIN_STATS: () => 'cache:admin:stats',
   SEARCH_SUGGESTIONS: (query: string, city?: string) =>
     `cache:suggest:${city ? city.toLowerCase() : 'all'}:${query.toLowerCase()}`,
+  SEARCH_SUGGESTIONS_PATTERN: () => 'cache:suggest:*',
   // Server-calculated order quotes, keyed per customer + service + request
   // instant (the frontend can fetch/reuse the exact quote it displayed).
   QUOTE: (customerId: string, sellerServiceId: string, timestamp: number) =>

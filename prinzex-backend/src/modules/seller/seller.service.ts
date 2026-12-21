@@ -2,6 +2,7 @@ import type { Prisma, Seller, SellerService } from '@prisma/client';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/database';
+import { syncSellerSearchDocument } from '../../config/elasticsearch';
 import { REDIS_KEYS, REDIS_TTL } from '../../config/redis';
 import { NotificationModel } from '../../models/mongo/Notification.model';
 import { OrderTimelineModel } from '../../models/mongo/Order.model';
@@ -219,6 +220,8 @@ export async function invalidateStoreCaches(sellerId: string): Promise<void> {
   await Promise.all([
     invalidateCache(REDIS_KEYS.STORE_DETAIL(sellerId)),
     invalidateCachePattern(REDIS_KEYS.STORE_LIST_PATTERN()),
+    invalidateCachePattern(REDIS_KEYS.SEARCH_SUGGESTIONS_PATTERN()),
+    syncSellerSearchDocument(sellerId),
   ]);
 }
 

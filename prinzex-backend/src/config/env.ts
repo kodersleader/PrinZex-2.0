@@ -25,6 +25,9 @@ export const env = cleanEnv(process.env, {
     desc: 'MongoDB connection string, e.g. mongodb://localhost:27017/prinzex',
   }),
 
+  // Elasticsearch (public store and service search)
+  ELASTICSEARCH_URL: str({ default: 'http://localhost:9200' }),
+
   // Redis (ioredis)
   REDIS_HOST: str({ default: 'localhost' }),
   REDIS_PORT: port({ default: 6379 }),

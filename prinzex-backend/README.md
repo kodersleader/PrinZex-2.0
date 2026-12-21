@@ -1,18 +1,19 @@
 # PrinZex Backend
 
-Multi-vendor printing marketplace API — Node.js 20 + Express + TypeScript (strict), with three datastores:
+Multi-vendor printing marketplace API — Node.js 20 + Express + TypeScript (strict), with PostgreSQL, MongoDB, Redis and Elasticsearch:
 
 | Store        | Purpose                                                                 |
 | ------------ | ----------------------------------------------------------------------- |
 | PostgreSQL   | Structured relational data (users, sellers, orders, payouts, reviews…) via **Prisma** |
 | MongoDB      | Document-heavy / high-write data (order timelines, live tracking, notifications, activity logs, CMS) via **Mongoose** |
 | Redis        | Cache, rate limiting, OTP/blacklist, live location, pub/sub via **ioredis** |
+| Elasticsearch | Full-text store/service discovery and autocomplete index |
 
 ## Quick start
 
 ```bash
 cp .env.example .env          # then fill in secrets
-docker compose up -d          # PostgreSQL + MongoDB + Redis
+docker compose up -d          # PostgreSQL + MongoDB + Redis + Elasticsearch
 npm install
 npm run db:migrate            # apply Prisma migrations
 npm run db:seed               # seed PostgreSQL
@@ -20,9 +21,33 @@ npm run db:seed:mongo         # seed MongoDB (references PG rows — run after d
 npm run dev                   # http://localhost:5000 (GET /health for liveness)
 ```
 
-`docker compose up -d` uses the credentials already present in `.env.example`
-(`postgres:password@localhost:5432/prinzex`, `mongodb://localhost:27017/prinzex`, `localhost:6379`),
-so a fresh clone boots without editing anything.
+`docker compose up -d` starts all local infrastructure. The backend Compose file maps
+PostgreSQL to host port `5433` to avoid conflicts with a local PostgreSQL service; the
+`.env.example` URL is set to match. Elasticsearch is available at
+`http://localhost:9200`; configure `ELASTICSEARCH_URL` in `.env` if it runs elsewhere.
+On API startup, the backend rebuilds the `prinzex-stores-v1` index from approved stores
+and active services. Seller profile, service, approval and order-related store updates
+are synchronized into the index. Search requests use Elasticsearch for text matching,
+filters, ranking and autocomplete; PostgreSQL remains the source of truth for returned
+store details. Elasticsearch runs without authentication in this local development
+Compose configuration—do not expose that configuration publicly.
+
+### Try store search
+
+```bash
+docker compose up -d elasticsearch
+curl http://localhost:9200/
+# Start/restart the API after Elasticsearch is healthy; startup rebuilds the search index.
+curl "http://localhost:5000/api/stores?q=photo%20printing&city=Kolkata"
+curl "http://localhost:5000/api/stores/search/suggestions?q=photo&city=Kolkata"
+```
+
+The `/api/stores` query parameter `q` searches store names, descriptions, service
+names and categories. Search also supports the existing city, rating, category,
+sort and pagination filters. `search/suggestions` uses the same Elasticsearch
+index for store and service autocomplete. Only approved stores and their active
+services are indexed. If you change store data directly in PostgreSQL, rebuild
+the index with `npm run search:reindex`.
 
 ### Seed credentials
 

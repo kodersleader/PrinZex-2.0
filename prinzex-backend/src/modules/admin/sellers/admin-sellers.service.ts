@@ -253,6 +253,7 @@ export async function rejectSeller(sellerId: string, reason: string): Promise<{ 
   });
 
   await runSideEffects('seller.rejected', [
+    () => invalidateStoreCaches(seller.id),
     () => (seller.status === 'PENDING' ? invalidateAdminStats() : Promise.resolve()),
     () =>
       notifySeller(
